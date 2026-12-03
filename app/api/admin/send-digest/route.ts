@@ -12,6 +12,7 @@ import { requireCronSecret } from '@/lib/auth'
 import { selectNewsletterNextStep } from '@/lib/newsletter-next-step'
 import { buildDigestEdition, formatDigestMetadata, validateDigestEdition } from '@/lib/digest-canonical'
 import { tallyResendBatch } from '@/lib/email/send-result'
+import { partitionRecipients } from '@/lib/email/recipients'
 
 function getSupabase() {
   return createClient(
@@ -215,6 +216,18 @@ export async function GET(request: Request) {
     return NextResponse.json({ sent: 0, message: 'No subscribers' })
   }
 
+  // Drop malformed recipients BEFORE building the batch. Resend validates every
+  // `to` atomically, so one bad address 422s the whole batch — a single junk
+  // signup silently blocked all delivery for two days (Dec 1-2 2026). Skipped rows
+  // are reported by id (never the address) so they can be cleaned up.
+  const recipients = partitionRecipients(subscribers)
+  if (recipients.invalidCount > 0) {
+    console.warn(`[send-digest] skipping ${recipients.invalidCount} subscriber(s) with an invalid email (ids: ${recipients.invalidIds.join(', ')}) — Resend would reject the batch`)
+  }
+  if (recipients.valid.length === 0) {
+    return NextResponse.json({ sent: 0, total: subscribers.length, skipped: recipients.invalidCount, skippedIds: recipients.invalidIds, message: 'No valid recipient emails' }, { status: 500 })
+  }
+
   const siteUrl = process.env.NEXT_PUBLIC_SITE_URL ?? 'https://topnewsclips.com'
   const resend = new Resend(resendKey)
 
@@ -231,11 +244,11 @@ export async function GET(request: Request) {
   let sent = 0
   const errors: string[] = []
 
-  for (let i = 0; i < subscribers.length; i += BATCH_SIZE) {
-    const batch = subscribers.slice(i, i + BATCH_SIZE)
+  for (let i = 0; i < recipients.valid.length; i += BATCH_SIZE) {
+    const batch = recipients.valid.slice(i, i + BATCH_SIZE)
     try {
       const emails = await Promise.all(
-        batch.map(async (subscriber: { id: string; email: string; unsubscribe_token: string }) => {
+        batch.map(async ({ subscriber, email }: { subscriber: { id: string; email: string; unsubscribe_token: string }; email: string }) => {
           const profile = await getPersonalizationProfile(supabase, subscriber.id)
           const personalizedContent = await personalizeDigestContent(supabase, digest.content, profile)
           const html = buildEmailHtml(personalizedContent, digest.date, siteUrl, storyMap)
@@ -244,7 +257,7 @@ export async function GET(request: Request) {
           const prefsUrl = preferenceLink(siteUrl, subscriber.id)
           return {
             from: 'TopNewsClips <digest@topnewsclips.com>',
-            to: subscriber.email,
+            to: email,
             subject,
             html: html.replace('{{preferences}}', prefsUrl).replace('{{unsubscribe}}', unsubUrl),
             text: text.replace('{{preferences}}', prefsUrl).replace('{{unsubscribe}}', unsubUrl),
@@ -270,9 +283,12 @@ export async function GET(request: Request) {
     await supabase.from('digests').update({ email_sent_at: new Date().toISOString() }).eq('id', digest.id)
   }
 
-  // Delivered nothing despite having subscribers → fail loudly (502) so the
-  // workflow's `curl --fail-with-body` step goes red and the healthcheck pings
+  // Delivered nothing to a non-empty valid-recipient list → fail loudly (502) so
+  // the workflow's `curl --fail-with-body` step goes red and the healthcheck pings
   // /fail, instead of a silent "sent: 0" masquerading as success.
   const status = sent === 0 ? 502 : 200
-  return NextResponse.json({ sent, total: subscribers.length, errors }, { status })
+  return NextResponse.json(
+    { sent, total: subscribers.length, skipped: recipients.invalidCount, skippedIds: recipients.invalidIds, errors },
+    { status },
+  )
 }
