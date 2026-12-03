@@ -37,6 +37,30 @@ describe('normalizeRecipient', () => {
   it('rejects a non-string', () => {
     expect(normalizeRecipient(42 as unknown as string)).toBeNull()
   })
+
+  // Resend enforces RFC rules our first regex missed — a real junk signup,
+  // g.r.eg.ory..b.ro.w.n.le.e@gmail.com, passed the lenient check and 422'd the
+  // whole batch (Dec 3 2026). Dots are legal, but `..` and dot-edges are not.
+  it('rejects consecutive dots (the Dec-3 junk signup) and dot-edges in the local part', () => {
+    expect(normalizeRecipient('g.r.eg.ory..b.ro.w.n.le.e@gmail.com')).toBeNull()
+    expect(normalizeRecipient('foo..bar@gmail.com')).toBeNull()
+    expect(normalizeRecipient('.foo@gmail.com')).toBeNull()
+    expect(normalizeRecipient('foo.@gmail.com')).toBeNull()
+  })
+
+  it('rejects malformed domains (consecutive dots, leading/trailing dot or hyphen, numeric TLD)', () => {
+    expect(normalizeRecipient('foo@gmail..com')).toBeNull()
+    expect(normalizeRecipient('foo@.gmail.com')).toBeNull()
+    expect(normalizeRecipient('foo@gmail.com.')).toBeNull()
+    expect(normalizeRecipient('foo@-gmail.com')).toBeNull()
+    expect(normalizeRecipient('foo@gmail.c0m')).toBeNull()
+  })
+
+  it('still accepts ordinary dotted addresses, plus-tags, and multi-label institutional domains', () => {
+    expect(normalizeRecipient('first.last@gmail.com')).toBe('first.last@gmail.com')
+    expect(normalizeRecipient('foo+digest@gmail.com')).toBe('foo+digest@gmail.com')
+    expect(normalizeRecipient('jas@bps.k12.mt.us')).toBe('jas@bps.k12.mt.us')
+  })
 })
 
 describe('partitionRecipients', () => {
