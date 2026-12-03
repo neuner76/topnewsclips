@@ -11,6 +11,7 @@ import { getPersonalizationProfile, personalizeDigestContent } from '@/lib/perso
 import { requireCronSecret } from '@/lib/auth'
 import { selectNewsletterNextStep } from '@/lib/newsletter-next-step'
 import { buildDigestEdition, formatDigestMetadata, validateDigestEdition } from '@/lib/digest-canonical'
+import { tallyResendBatch } from '@/lib/email/send-result'
 
 function getSupabase() {
   return createClient(
@@ -254,10 +255,12 @@ export async function GET(request: Request) {
           }
         })
       )
-      await resend.batch.send(
-        emails
-      )
-      sent += batch.length
+      // Resend reports API failures in the response ({ data, error }) rather than
+      // throwing, so inspect the result — don't count a rejected batch as sent.
+      const result = await resend.batch.send(emails)
+      const tally = tallyResendBatch(result, batch.length)
+      sent += tally.sentDelta
+      if (tally.error) errors.push(`Batch ${i / BATCH_SIZE + 1}: ${tally.error}`)
     } catch (err) {
       errors.push(`Batch ${i / BATCH_SIZE + 1}: ${err instanceof Error ? err.message : String(err)}`)
     }
@@ -267,5 +270,9 @@ export async function GET(request: Request) {
     await supabase.from('digests').update({ email_sent_at: new Date().toISOString() }).eq('id', digest.id)
   }
 
-  return NextResponse.json({ sent, total: subscribers.length, errors })
+  // Delivered nothing despite having subscribers → fail loudly (502) so the
+  // workflow's `curl --fail-with-body` step goes red and the healthcheck pings
+  // /fail, instead of a silent "sent: 0" masquerading as success.
+  const status = sent === 0 ? 502 : 200
+  return NextResponse.json({ sent, total: subscribers.length, errors }, { status })
 }
