@@ -8,6 +8,7 @@ import { assessStateAffiliated } from './digest-risk'
 import { enforceLeadEligibility, type LeadDegradedNotice } from './lead-enforcement'
 import { needToKnowFreshness, SECONDARY_SECTION_MAX_AGE_HOURS } from './digest-freshness'
 import { selectNeedToKnowBackfill, NEED_TO_KNOW_TARGET, pickComedyBackstop, selectGlobalLensBackfill, GLOBAL_LENS_TARGET, type LensCandidate, selectInTheKnowBackfill, type InTheKnowCandidate, type InTheKnowCategory } from './digest-fallback'
+import { sharesTopic } from './digest-world-view'
 import { dedupeByIncident } from './digest-dedupe'
 import { repairLensOutletEcho } from './feed-editorial'
 import { buildDigestIntroLLM, buildDigestIntro, type DigestIntro } from './digest-intro'
@@ -2020,15 +2021,23 @@ ${worldViewForPrompt.length > 0 ? `\nINTERNATIONAL PERSPECTIVES (how global outl
     for (const ntk of content.needToKnow) {
       if (!ntk.howWorldSeesIt) continue
       const seenOutlets = new Set<string>()
+      // Topical-overlap gate: the model sometimes attaches a foreign clip that only
+      // thematically rhymes with the card (Dec 8 2026: a Greece/Israel exercise on a
+      // US-jet-friendly-fire lead). Require the entry's real DB title to share >=2
+      // significant words with the card; a stretch is dropped, and an entry with no
+      // genuine foreign take shows nothing rather than a non-sequitur.
+      const cardText = `${ntk.sectionTitle} ${(ntk.paragraphs ?? []).join(' ')}`
       ntk.howWorldSeesIt = ntk.howWorldSeesIt.filter(w => {
-        if (!titleMap.has(w.slug)) return false
+        const dbTitle = titleMap.get(w.slug)
+        if (!dbTitle) return false
+        if (!sharesTopic(cardText, dbTitle)) return false  // drop off-topic stretch
         if (GEO_LABELS.has(w.region.toLowerCase())) {
           const outletName = outletNameMap.get(w.slug)
           if (outletName) w.region = outletName
         }
         if (seenOutlets.has(w.region)) return false  // drop duplicate outlet
         seenOutlets.add(w.region)
-        w.title = titleMap.get(w.slug)!
+        w.title = dbTitle
         return true
       })
       if (ntk.howWorldSeesIt.length === 0) delete ntk.howWorldSeesIt
